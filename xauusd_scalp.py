@@ -8,11 +8,16 @@ Eslatma: GC=F futures narxi, spot XAUUSD'dan bir necha $ farq qiladi.
          MT5 ulaganda faqat load() funksiyasini almashtirasiz.
 """
 import sys, time
+from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 import yfinance as yf
 
 SYMBOL = "GC=F"
+MAX_RISK_ATR = 1.0   # SL masofasi M5 ATR dan oshsa, savdo berilmaydi (kichikroq = qattiqroq)
+MIN_RISK_ATR = 0.5   # SL juda yaqin bo'lmasin (shovqin urib chiqmasin)
+MIN_RR = 1.5         # TP1 uchun minimal Risk:Reward
+LINE = "=" * 30
 
 
 # ---------- MA'LUMOT ----------
@@ -22,7 +27,10 @@ def load(interval, period):
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna()
-    df.index = df.index.tz_localize("UTC") if df.index.tz is None else df.index.tz_convert("UTC")
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("America/New_York").tz_convert("UTC")
+    else:
+        df.index = df.index.tz_convert("UTC")
     return df
 
 
@@ -153,6 +161,16 @@ def session_name(ts):
 # ---------- ASOSIY ANALIZ ----------
 def analyze():
     m5, m15, h1 = load("5m", "5d"), load("15m", "10d"), load("1h", "60d")
+    now = datetime.now(timezone.utc)
+    age = (now - m5.index[-1].to_pydatetime()).total_seconds() / 60
+    if age > 30 or age < -10:
+        tsh0 = (now + pd.Timedelta(hours=5)).strftime("%H:%M")
+        print(LINE)
+        print(f"XAUUSD   {tsh0} (UZ)")
+        print("NEYTRAL: bozor yopiq yoki")
+        print(f"ma'lumot eski ({abs(age) / 60:.1f} soat)")
+        print(LINE)
+        return
     price = m5.close.iloc[-1]
     a5, a15 = atr(m5).iloc[-1], atr(m15).iloc[-1]
 
@@ -233,44 +251,69 @@ def analyze():
         verdict = "NEYTRAL: kut, setup yo'q"
 
     # Chiqarish
-    ts = m5.index[-1]
-    tsh = (ts + pd.Timedelta(hours=5)).strftime("%H:%M")
-    print("=" * 46)
-    print(f"XAUUSD (GC=F)  narx: {price:.2f}   Toshkent: {tsh}")
-    print(f"Sessiya: {session_name(ts)}   ATR(M5): {a5:.2f}")
-    print(f"BALL: {score:+d}   =>  {verdict}")
-    print("-" * 46)
+    tsh = (now + pd.Timedelta(hours=5)).strftime("%H:%M")
+    print(LINE)
+    print(f"XAUUSD {price:.2f}   {tsh} (UZ)")
+    print(f"Sessiya: {session_name(now)}")
+    print(f"ATR(M5): {a5:.2f}")
+    print(f"BALL {score:+d}: {verdict}")
+    print("-" * 30)
     for n in notes:
-        print(" •", n)
-    print("-" * 46)
+        print("•", n)
+    print("-" * 30)
     if eqh or eql:
-        print(f"Equal levels: EQH {eqh and round(eqh, 2)} | EQL {eql and round(eql, 2)} (likvidlik magnit)")
+        print(f"EQH {eqh and round(eqh, 2)} | EQL {eql and round(eql, 2)}")
     if bull_z:
-        z = bull_z[0]; print(f"Eng yaqin demand: {z[0]} {z[2]:.2f}-{z[3]:.2f}")
+        z = bull_z[0]; print(f"Demand: {z[0]} {z[2]:.2f}-{z[3]:.2f}")
     if bear_z:
-        z = bear_z[0]; print(f"Eng yaqin supply: {z[0]} {z[2]:.2f}-{z[3]:.2f}")
+        z = bear_z[0]; print(f"Supply: {z[0]} {z[2]:.2f}-{z[3]:.2f}")
 
-    # Ssenariy
+    # Ssenariy: kirish zona o'rtasida (50%), SL zona chetidan tashqarida
     sh_m15, sl_m15 = swings(m15)
+    max_risk = MAX_RISK_ATR * a5
+    found = False
     if score >= 4 and bull_z:
-        z = bull_z[0]
-        entry, sl = z[3], z[2] - 0.3 * a5
-        risk = max(entry - sl, 0.1)
-        ups = [p for (_, p) in sh_m15 if p > entry + risk]
-        tp1 = min(ups) if ups else entry + 2 * risk
-        print(f"\nLONG: {z[0]} zonaga retest kut\n  Kirish {entry:.2f} | SL {sl:.2f} | TP1 {tp1:.2f} | TP2 {entry + 3 * risk:.2f}")
-        print(f"  RR(TP1) = {(tp1 - entry) / risk:.1f}")
+        for z in bull_z[:4]:
+            entry = (z[2] + z[3]) / 2
+            sl = min(z[2] - 0.1 * a5, entry - MIN_RISK_ATR * a5)
+            risk = entry - sl
+            if risk > max_risk:
+                continue
+            ups = [p for (_, p) in sh_m15 if p > entry + MIN_RR * risk]
+            tp1 = min(ups) if ups else entry + MIN_RR * risk
+            tp2 = max(entry + 3 * risk, tp1 + risk)
+            print(f"\nLONG {z[0]} retest")
+            print(f"Kirish {entry:.2f}")
+            print(f"SL {sl:.2f} (${risk:.1f})")
+            print(f"TP1 {tp1:.2f} RR {(tp1 - entry) / risk:.1f}")
+            print(f"TP2 {tp2:.2f}")
+            found = True
+            break
     elif score <= -4 and bear_z:
-        z = bear_z[0]
-        entry, sl = z[2], z[3] + 0.3 * a5
-        risk = max(sl - entry, 0.1)
-        dns = [p for (_, p) in sl_m15 if p < entry - risk]
-        tp1 = max(dns) if dns else entry - 2 * risk
-        print(f"\nSHORT: {z[0]} zonaga retest kut\n  Kirish {entry:.2f} | SL {sl:.2f} | TP1 {tp1:.2f} | TP2 {entry - 3 * risk:.2f}")
-        print(f"  RR(TP1) = {(entry - tp1) / risk:.1f}")
-    else:
-        print("\nSetup yo'q. Zonaga narx kelishi yoki sweep+CHoCH kut.")
-    print("=" * 46)
+        for z in bear_z[:4]:
+            entry = (z[2] + z[3]) / 2
+            sl = max(z[3] + 0.1 * a5, entry + MIN_RISK_ATR * a5)
+            risk = sl - entry
+            if risk > max_risk:
+                continue
+            dns = [p for (_, p) in sl_m15 if p < entry - MIN_RR * risk]
+            tp1 = max(dns) if dns else entry - MIN_RR * risk
+            tp2 = min(entry - 3 * risk, tp1 - risk)
+            print(f"\nSHORT {z[0]} retest")
+            print(f"Kirish {entry:.2f}")
+            print(f"SL {sl:.2f} (${risk:.1f})")
+            print(f"TP1 {tp1:.2f} RR {(entry - tp1) / risk:.1f}")
+            print(f"TP2 {tp2:.2f}")
+            found = True
+            break
+    if not found:
+        if abs(score) >= 4:
+            print(f"\nZonalar keng, SL > ${max_risk:.1f}.")
+            print("Kirma, kichik zona kut.")
+        else:
+            print("\nSetup yo'q. Sweep+CHoCH yoki")
+            print("zonaga retest kut.")
+    print(LINE)
 
 
 if __name__ == "__main__":
