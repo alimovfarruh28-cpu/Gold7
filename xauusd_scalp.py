@@ -14,8 +14,10 @@ import pandas as pd
 import yfinance as yf
 
 SYMBOL = "GC=F"
-MAX_RISK_ATR = 1.0   # SL masofasi M5 ATR dan oshsa, savdo berilmaydi (kichikroq = qattiqroq)
-MIN_RISK_ATR = 0.5   # SL juda yaqin bo'lmasin (shovqin urib chiqmasin)
+PIP = 0.10           # 1 pip = $0.10 (XAUUSD)
+SL_MIN_PIPS = 5      # SL eng kami
+SL_MAX_PIPS = 15     # SL eng ko'pi (oshsa, savdo berilmaydi)
+SL_BUFFER = 0.3      # model SL: daraja/retest cho'qqisidan yuqorida ($)
 MIN_RR = 1.5         # TP1 uchun minimal Risk:Reward
 LINE = "=" * 30
 
@@ -145,6 +147,77 @@ def fvgs(df, tf):
     return out
 
 
+# ---------- A / V MODEL ----------
+def flip(df):
+    return pd.DataFrame({"open": -df.open, "high": -df.low, "low": -df.high,
+                         "close": -df.close, "volume": df.volume})
+
+
+def a_model(d, a, look=80):
+    """Bearish Quasimodo / A model (SHORT): H1 cho'qqi -> L1 pasti -> H1 ustiga sweep (S) -> L1 buziladi -> H1 ga retest.
+    Bosqich: 3 = buzildi, retest kut | 4 = retest zonasida (kirish) | 5 = retest o'tdi, kech."""
+    d = d.iloc[-look:].reset_index(drop=True)
+    sh, _ = swings(d)
+    price = d.close.iloc[-1]
+    tol = 0.25 * a
+    for k2 in range(len(sh) - 1, 0, -1):
+        i2, S = sh[k2]
+        for k1 in range(k2 - 1, -1, -1):
+            i1, H1 = sh[k1]
+            if i2 - i1 < 3 or S <= H1 + 0.05 * a:
+                continue
+            L1 = d.low.iloc[i1:i2 + 1].min()
+            if H1 - L1 < 0.5 * a:
+                continue
+            brk = np.where(d.close.values[i2 + 1:] < L1)[0]
+            if brk.size == 0:
+                continue
+            ib = i2 + 1 + brk[0]
+            if (d.close.values[ib:] > S).any():
+                continue
+            post = d.iloc[ib + 1:]
+            touch = np.where(post.high.values >= H1 - tol)[0]
+            R = None
+            if touch.size == 0:
+                stage = 3
+            else:
+                R = post.high.values[touch].max()
+                if R > S:
+                    continue
+                last_touch = ib + 1 + touch[-1]
+                if (len(d) - 1 - last_touch) <= 6 and price <= R:
+                    # QML ga soya bilan tegib, tana ostida yopilgan bo'lsa = rad etish (kirish)
+                    stage = 4 if d.close.values[last_touch] < H1 else 3
+                else:
+                    stage = 5
+            return {"stage": stage, "H1": H1, "S": S, "L1": L1, "R": R, "price": price, "d": d}
+    return None
+
+
+def model_trade(df, a, flipped):
+    """flipped=False: A model (SHORT). flipped=True: V model (LONG, narx ko'zgusida hisoblanadi)."""
+    d = flip(df) if flipped else df
+    m = a_model(d, a)
+    if not m:
+        return None
+    sg = -1 if flipped else 1
+    out = {"side": "LONG" if flipped else "SHORT", "stage": m["stage"]}
+    if m["stage"] == 5:
+        return out
+    entry = m["price"] if m["stage"] == 4 else m["H1"]
+    base = m["R"] if m["R"] is not None else m["H1"]
+    sl = base + SL_BUFFER
+    risk = max(sl - entry, SL_MIN_PIPS * PIP)
+    sl = entry + risk
+    _, sl_d = swings(m["d"])
+    dns = [p for (_, p) in sl_d if p < entry - MIN_RR * risk]
+    tp1 = max(dns) if dns else entry - MIN_RR * risk
+    tp2 = min(entry - 3 * risk, tp1 - risk)
+    out.update(entry=sg * entry, sl=sg * sl, tp1=sg * tp1, tp2=sg * tp2, risk=risk,
+               rr=(entry - tp1) / risk, wide=risk > SL_MAX_PIPS * PIP)
+    return out
+
+
 def session_name(ts):
     h = ts.hour  # UTC
     if 0 <= h < 7:
@@ -236,6 +309,19 @@ def analyze():
         else:
             score -= 1; notes.append("Premium zonada (-1)")
 
+    # A / V model
+    ma = model_trade(m5, a5, False)
+    mv = model_trade(m5, a5, True)
+    for mt_ in (ma, mv):
+        if mt_:
+            nm_ = "V" if mt_["side"] == "LONG" else "A"
+            if mt_["stage"] in (3, 4):
+                sc_ = 3 if mt_["side"] == "LONG" else -3
+                score += sc_
+                notes.append(f"QM ({nm_}): {mt_['stage']}-bosqich ({sc_:+d})")
+            else:
+                notes.append(f"QM ({nm_}): retest o'tdi, kech (0)")
+
     # Zonalar
     zones = (order_blocks(m5, a5, "M5") + order_blocks(m15, a15, "M15") +
              fvgs(m5, "M5") + fvgs(m15, "M15"))
@@ -268,14 +354,33 @@ def analyze():
     if bear_z:
         z = bear_z[0]; print(f"Supply: {z[0]} {z[2]:.2f}-{z[3]:.2f}")
 
-    # Ssenariy: kirish zona o'rtasida (50%), SL zona chetidan tashqarida
+    # Ssenariy
     sh_m15, sl_m15 = swings(m15)
-    max_risk = MAX_RISK_ATR * a5
+    max_risk = SL_MAX_PIPS * PIP
+    min_risk = SL_MIN_PIPS * PIP
     found = False
-    if score >= 4 and bull_z:
+    mt = None
+    if score >= 4 and mv and mv["stage"] in (3, 4):
+        mt = mv
+    elif score <= -4 and ma and ma["stage"] in (3, 4):
+        mt = ma
+    if mt:
+        nm = "V" if mt["side"] == "LONG" else "A"
+        found = True
+        if mt["wide"]:
+            print(f"\nQM ({nm}), lekin SL {mt['risk'] / PIP:.0f} pip > {SL_MAX_PIPS}.")
+            print("Kirma, kichik retest kut.")
+        else:
+            kind = "retest zonasida" if mt["stage"] == 4 else "limit, retest kut"
+            print(f"\nQM {mt['side']} ({kind})")
+            print(f"Kirish {mt['entry']:.2f}")
+            print(f"SL {mt['sl']:.2f} ({mt['risk'] / PIP:.0f} pip)")
+            print(f"TP1 {mt['tp1']:.2f} RR {mt['rr']:.1f}")
+            print(f"TP2 {mt['tp2']:.2f}")
+    if not found and score >= 4 and bull_z:
         for z in bull_z[:4]:
             entry = (z[2] + z[3]) / 2
-            sl = min(z[2] - 0.1 * a5, entry - MIN_RISK_ATR * a5)
+            sl = min(z[2] - 0.1 * a5, entry - min_risk)
             risk = entry - sl
             if risk > max_risk:
                 continue
@@ -284,15 +389,15 @@ def analyze():
             tp2 = max(entry + 3 * risk, tp1 + risk)
             print(f"\nLONG {z[0]} retest")
             print(f"Kirish {entry:.2f}")
-            print(f"SL {sl:.2f} (${risk:.1f})")
+            print(f"SL {sl:.2f} ({risk / PIP:.0f} pip)")
             print(f"TP1 {tp1:.2f} RR {(tp1 - entry) / risk:.1f}")
             print(f"TP2 {tp2:.2f}")
             found = True
             break
-    elif score <= -4 and bear_z:
+    elif not found and score <= -4 and bear_z:
         for z in bear_z[:4]:
             entry = (z[2] + z[3]) / 2
-            sl = max(z[3] + 0.1 * a5, entry + MIN_RISK_ATR * a5)
+            sl = max(z[3] + 0.1 * a5, entry + min_risk)
             risk = sl - entry
             if risk > max_risk:
                 continue
@@ -301,14 +406,14 @@ def analyze():
             tp2 = min(entry - 3 * risk, tp1 - risk)
             print(f"\nSHORT {z[0]} retest")
             print(f"Kirish {entry:.2f}")
-            print(f"SL {sl:.2f} (${risk:.1f})")
+            print(f"SL {sl:.2f} ({risk / PIP:.0f} pip)")
             print(f"TP1 {tp1:.2f} RR {(entry - tp1) / risk:.1f}")
             print(f"TP2 {tp2:.2f}")
             found = True
             break
     if not found:
         if abs(score) >= 4:
-            print(f"\nZonalar keng, SL > ${max_risk:.1f}.")
+            print(f"\nSL {SL_MAX_PIPS} pip dan katta.")
             print("Kirma, kichik zona kut.")
         else:
             print("\nSetup yo'q. Sweep+CHoCH yoki")
