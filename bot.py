@@ -1,26 +1,48 @@
-import io, os, html, contextlib, sys
-import requests
-from xauusd_scalp import analyze
+import os, sys, json
+from xauusd_scalp import analyze, tg_text, tg_photo, lot_text
 
-TOKEN = os.environ["TG_TOKEN"]
-CHAT = os.environ["TG_CHAT"]
+STATE = "state.json"
 FORCE = os.environ.get("FORCE") == "1"
 
-buf = io.StringIO()
-with contextlib.redirect_stdout(buf):
-    analyze()
-text = buf.getvalue()
 
-# Avtomatik rejimda faqat setup bo'lsa yuboradi; qo'lda ishga tushirsangiz doim yuboradi
-if "NEYTRAL" in text and not FORCE:
-    print("Setup yo'q, yuborilmadi")
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(s):
+    with open(STATE, "w") as f:
+        json.dump(s, f)
+
+
+state = load_state()
+res = analyze()
+sig = res["sig"]
+
+# Avtomatik rejimda: faqat YANGI setup bo'lsa yuboradi (takrorlanmaydi).
+send = FORCE or (sig is not None and sig != state.get("sig"))
+if sig is None:
+    state["sig"] = None
+elif send:
+    state["sig"] = sig
+save_state(state)
+
+if not send:
+    print("Yuborilmadi (setup yo'q yoki takror):", sig)
     sys.exit(0)
 
-r = requests.post(
-    f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-    data={"chat_id": CHAT, "text": "<pre>" + html.escape(text) + "</pre>", "parse_mode": "HTML"},
-    timeout=30,
-)
-print(r.status_code, r.text[:200])
-if not r.ok:
+text = res["text"]
+if res["plan"]:
+    text += "\n" + lot_text(res["plan"])
+if not tg_text(text):
     sys.exit(1)
+
+if res["state"] == "ok":
+    try:
+        from chart import make_chart
+        tg_photo(make_chart(res["m5"], res, "chart.png"))
+    except Exception as ex:
+        print("Grafik xato:", ex)
