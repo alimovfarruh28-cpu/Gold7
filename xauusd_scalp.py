@@ -15,6 +15,7 @@ PIP = 0.10            # 1 pip = $0.10 (XAUUSD)
 SL_MIN_PIPS = 5       # SL eng kami
 SL_MAX_PIPS = 15      # SL eng ko'pi (oshsa, savdo berilmaydi)
 SL_BUFFER = 0.3       # QM SL: daraja/retest cho'qqisidan narida ($)
+SCORE_GATE = 4       # signal uchun minimal |ball|
 MIN_RR = 1.5          # TP1 uchun minimal Risk:Reward
 SPREAD = 0.30         # backtestda har savdoga spred ($)
 NEWS_BEFORE = 30      # yangilikdan necha daqiqa OLDIN savdo yo'q
@@ -418,9 +419,9 @@ def evaluate(m5, m15, h1, now, news=None, source=""):
     bull_z = sorted([z for z in zones if z[1] == "bull" and z[3] <= price], key=lambda z: -z[3])
     bear_z = sorted([z for z in zones if z[1] == "bear" and z[2] >= price], key=lambda z: z[2])
 
-    if score >= 4:
+    if score >= SCORE_GATE:
         verdict = "BULLISH (LONG)"
-    elif score <= -4:
+    elif score <= -SCORE_GATE:
         verdict = "BEARISH (SHORT)"
     else:
         verdict = "NEYTRAL: kut, setup yo'q"
@@ -450,9 +451,9 @@ def evaluate(m5, m15, h1, now, news=None, source=""):
     plan = None
     msg = None
     mt = None
-    if score >= 4 and mv and mv["stage"] in (3, 4):
+    if score >= SCORE_GATE and mv and mv["stage"] in (3, 4):
         mt = mv
-    elif score <= -4 and ma and ma["stage"] in (3, 4):
+    elif score <= -SCORE_GATE and ma and ma["stage"] in (3, 4):
         mt = ma
     if mt:
         nm = "V" if mt["side"] == "LONG" else "A"
@@ -463,7 +464,7 @@ def evaluate(m5, m15, h1, now, news=None, source=""):
                         tp1=mt["tp1"], tp2=mt["tp2"], risk=mt["risk"], rr=mt["rr"],
                         limit=(mt["stage"] == 3), level=mt["qml"],
                         title=f"QM {mt['side']} ({nm}), " + ("retest zonasida" if mt["stage"] == 4 else "limit, retest kut"))
-    if plan is None and msg is None and score >= 4 and bull_z:
+    if plan is None and msg is None and score >= SCORE_GATE and bull_z:
         for z in bull_z[:4]:
             entry = (z[2] + z[3]) / 2
             sl = min(z[2] - 0.1 * a5, entry - min_risk)
@@ -477,7 +478,7 @@ def evaluate(m5, m15, h1, now, news=None, source=""):
                         tp2=float(tp2), risk=float(risk), rr=float((tp1 - entry) / risk), limit=True,
                         level=float(entry), title=f"LONG {z[0]} retest")
             break
-    elif plan is None and msg is None and score <= -4 and bear_z:
+    elif plan is None and msg is None and score <= -SCORE_GATE and bear_z:
         for z in bear_z[:4]:
             entry = (z[2] + z[3]) / 2
             sl = max(z[3] + 0.1 * a5, entry + min_risk)
@@ -506,7 +507,7 @@ def evaluate(m5, m15, h1, now, news=None, source=""):
         P("")
         for ln in msg:
             P(ln)
-    elif abs(score) >= 4:
+    elif abs(score) >= SCORE_GATE:
         P("")
         P(f"SL {SL_MAX_PIPS} pip dan katta.")
         P("Kirma, kichik zona kut.")

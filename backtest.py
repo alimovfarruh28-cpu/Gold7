@@ -132,11 +132,45 @@ def summary(trades, expired, m5):
     return "\n".join(L)
 
 
+CONFIGS = [  # (SL min pip, SL max pip, SL bufer $, ball chegarasi)
+    (5, 15, 0.3, 4),     # hozirgi sozlama
+    (10, 30, 0.8, 4),
+    (20, 50, 1.5, 4),
+    (30, 80, 2.5, 4),
+    (20, 50, 1.5, 6),
+    (30, 80, 2.5, 6),
+]
+
+
+def one_line(cfg, trades, expired):
+    mn, mx, buf, gate = cfg
+    n = len(trades)
+    if n == 0:
+        return f"SL {mn}-{mx}p, ball>={gate}: savdo yo'q"
+    rn = [t["Rn"] for t in trades]
+    w = sum(1 for r in rn if r > 0) / n * 100
+    return f"SL {mn}-{mx}p, b>={gate}: {n} ta, {w:.0f}%, {sum(rn) / n:+.2f}R, jami {sum(rn):+.0f}R"
+
+
 if __name__ == "__main__":
+    import xauusd_scalp as x
     m5, m15, h1 = load("5m", True), load("15m", True), load("1h", True)
     print("M5:", len(m5), "sham", m5.index[0], "->", m5.index[-1])
-    trades, expired = run(m5, m15, h1)
-    text = summary(trades, expired, m5)
+    rows, best = [], None
+    for cfg in CONFIGS:
+        x.SL_MIN_PIPS, x.SL_MAX_PIPS, x.SL_BUFFER, x.SCORE_GATE = cfg
+        trades, expired = run(m5, m15, h1)
+        rows.append(one_line(cfg, trades, expired))
+        print(rows[-1])
+        if len(trades) >= 10:
+            avg = sum(t["Rn"] for t in trades) / len(trades)
+            if best is None or avg > best[0]:
+                best = (avg, cfg, trades, expired)
+    d0, d1 = m5.index[WARM].strftime("%d.%m"), m5.index[-1].strftime("%d.%m")
+    text = f"BACKTEST {d0}-{d1} | {SOURCE['name']} | spred ${SPREAD:.2f}\n" + "-" * 30 + "\n" + "\n".join(rows)
+    if best:
+        x.SL_MIN_PIPS, x.SL_MAX_PIPS, x.SL_BUFFER, x.SCORE_GATE = best[1]
+        text += "\n" + "-" * 30 + "\nENG YAXSHISI:\n" + summary(best[2], best[3], m5)
     print(text)
     try:
         tg_text(text)
